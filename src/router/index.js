@@ -168,6 +168,18 @@ const routes = [
             meta: { requiresSkpdSync: true }
           },
           {
+            path: 'cek-apbd',
+            name: 'CekApbd',
+            component: () => import('../views/CekApbdView.vue'),
+            meta: { requiresSkpdSync: true }
+          },
+          {
+            path: 'cek-apbd/puskesmas',
+            name: 'CekApbdPuskesmas',
+            component: () => import('../views/CekApbdPuskesmasView.vue'),
+            meta: { requiresSkpdSync: true }
+          },
+          {
             path: 'efisiensi',
             name: 'EfisiensiBelanja',
             component: () => import('../views/EfisiensiBelanjaView.vue'),

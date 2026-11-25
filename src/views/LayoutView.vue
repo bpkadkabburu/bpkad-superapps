@@ -3,7 +3,7 @@ import { computed } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { useAuthStore } from '../stores/auth'
 import { useTahunStore } from '../stores/tahun'
-import { HomeFilled, DataAnalysis, Document, FolderOpened, WarningFilled, TrendCharts, PieChart, Histogram, Tickets, Wallet, Notebook, Calendar, UserFilled, OfficeBuilding, CircleCheck } from '@element-plus/icons-vue'
+import { HomeFilled, DataAnalysis, Document, FolderOpened, WarningFilled, TrendCharts, PieChart, Histogram, Tickets, Wallet, Notebook, Calendar, UserFilled, OfficeBuilding, CircleCheck, Finished, List, FirstAidKit } from '@element-plus/icons-vue'
 
 const router = useRouter()
 const route = useRoute()
@@ -232,6 +232,21 @@ function goHome() {
               <el-icon><CircleCheck /></el-icon>
               <span>Cek Rancangan Pagu</span>
             </el-menu-item>
+
+            <el-sub-menu index="cek-apbd">
+              <template #title>
+                <el-icon><Finished /></el-icon>
+                <span>Cek Kunci APBD</span>
+              </template>
+              <el-menu-item :index="`/tahun/${tahun}/cek-apbd`">
+                <el-icon><List /></el-icon>
+                <span>Checklist</span>
+              </el-menu-item>
+              <el-menu-item :index="`/tahun/${tahun}/cek-apbd/puskesmas`">
+                <el-icon><FirstAidKit /></el-icon>
+                <span>Puskesmas</span>
+              </el-menu-item>
+            </el-sub-menu>
 
             <el-menu-item :index="`/tahun/${tahun}/efisiensi`">
               <el-icon><TrendCharts /></el-icon>
