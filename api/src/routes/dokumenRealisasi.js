@@ -42,18 +42,20 @@ function bangunFilter(c, { abaikanBulan = false } = {}) {
     params.push(bulan)
   }
 
-  // Batas tanggal dokumen — dipakai untuk memotong di tengah bulan berjalan
+  // Batas tanggal SP2D — dipakai untuk memotong di tengah bulan berjalan
   // ("realisasi s.d. tanggal sekian"), jadi tetap berlaku walau bulan diabaikan.
+  // Dasarnya tanggal SP2D (kas keluar), bukan tanggal dokumen; dokumen yang
+  // belum ber-SP2D (tanggal_sp2d NULL) otomatis tidak lolos selama batas aktif.
   // Perbandingannya pada rentang waktu, bukan DATE(), supaya jam pada
-  // tanggal_dokumen (kalau ada) tidak ikut memotong hari terakhir.
+  // tanggal_sp2d (kalau ada) tidak ikut memotong hari terakhir.
   const tanggalDari = tanggalIso(c.req.query('tanggalDari'))
   if (tanggalDari) {
-    klausa.push('dr.tanggal_dokumen >= ?')
+    klausa.push('dr.tanggal_sp2d >= ?')
     params.push(`${tanggalDari} 00:00:00`)
   }
   const tanggalSampai = tanggalIso(c.req.query('tanggalSampai'))
   if (tanggalSampai) {
-    klausa.push('dr.tanggal_dokumen < ? + INTERVAL 1 DAY')
+    klausa.push('dr.tanggal_sp2d < ? + INTERVAL 1 DAY')
     params.push(`${tanggalSampai} 00:00:00`)
   }
 
@@ -102,6 +104,7 @@ const KOLOM_URUT = {
   nilai_realisasi: 'dr.nilai_realisasi',
   nilai_sp2d: 'dr.nilai_sp2d',
   tanggal_dokumen: 'dr.tanggal_dokumen',
+  tanggal_sp2d: 'dr.tanggal_sp2d',
   bulan: 'dr.bulan',
   kode_rekening: 'dr.kode_rekening',
   nomor_dokumen: 'dr.nomor_dokumen',
@@ -114,6 +117,28 @@ function klausaUrut(c) {
   const arah = String(c.req.query('sortDir') || '').toLowerCase() === 'asc' ? 'ASC' : 'DESC'
   // dr.id sebagai pemecah seri, supaya paginasi tidak mengacak baris bernilai sama.
   return `${kolom} ${arah}, dr.id`
+}
+
+async function ringkasanDokumen(tahun_id, f) {
+  const [[agg]] = await db.query(
+    `SELECT COUNT(*) AS total,
+       COALESCE(SUM(dr.nilai_realisasi), 0) AS nilai,
+       COALESCE(SUM(CASE WHEN ${SP2D_ADA} THEN dr.nilai_realisasi ELSE 0 END), 0) AS nilai_sp2d,
+       COALESCE(SUM(CASE WHEN ${SP2D_ADA} THEN 1 ELSE 0 END), 0) AS dokumen_sp2d
+     FROM dokumen_realisasi dr
+     WHERE dr.tahun_id = ?${f.sql}`,
+    [tahun_id, ...f.params]
+  )
+  return agg
+}
+
+function bentukRingkasan(agg) {
+  return {
+    dokumen: Number(agg.total) || 0,
+    nilai: Number(agg.nilai) || 0,
+    nilaiSp2d: Number(agg.nilai_sp2d) || 0,
+    dokumenSp2d: Number(agg.dokumen_sp2d) || 0,
+  }
 }
 
 async function idTahun(tahun) {
@@ -132,18 +157,16 @@ router.get('/', async (c) => {
   const page = Math.max(1, Number(c.req.query('page')) || 1)
   const pageSize = Math.min(500, Math.max(1, Number(c.req.query('pageSize')) || 50))
 
-  const [[agg]] = await db.query(
-    `SELECT COUNT(*) AS total,
-       COALESCE(SUM(dr.nilai_realisasi), 0) AS nilai,
-       COALESCE(SUM(CASE WHEN ${SP2D_ADA} THEN dr.nilai_realisasi ELSE 0 END), 0) AS nilai_sp2d,
-       COALESCE(SUM(CASE WHEN ${SP2D_ADA} THEN 1 ELSE 0 END), 0) AS dokumen_sp2d
-     FROM dokumen_realisasi dr
-     WHERE dr.tahun_id = ?${f.sql}`,
-    [tahun_id, ...f.params]
-  )
+  const agg = await ringkasanDokumen(tahun_id, f)
 
+  // Kolom DATETIME diformat di SQL: kalau dikirim mentah, driver mengubahnya
+  // jadi Date zona lokal (WIT, +09:00) lalu JSON menulisnya dalam UTC — tanggal
+  // 3 Agustus 00:00 tampil sebagai "2026-08-02T15:00:00.000Z". Alias ditaruh
+  // setelah dr.* supaya menimpa nilai mentahnya.
   const [rows] = await db.query(
-    `SELECT dr.*
+    `SELECT dr.*,
+       DATE_FORMAT(dr.tanggal_dokumen, '%Y-%m-%d') AS tanggal_dokumen,
+       DATE_FORMAT(dr.tanggal_sp2d, '%Y-%m-%d') AS tanggal_sp2d
      FROM dokumen_realisasi dr
      WHERE dr.tahun_id = ?${f.sql}
      ORDER BY ${klausaUrut(c)}
@@ -156,12 +179,86 @@ router.get('/', async (c) => {
     total: Number(agg.total) || 0,
     page,
     pageSize,
-    ringkasan: {
-      dokumen: Number(agg.total) || 0,
-      nilai: Number(agg.nilai) || 0,
-      nilaiSp2d: Number(agg.nilai_sp2d) || 0,
-      dokumenSp2d: Number(agg.dokumen_sp2d) || 0,
-    },
+    ringkasan: bentukRingkasan(agg),
+  })
+})
+
+// Satu baris per nomor SP2D. Nilai realisasi dijumlah dari baris yang lolos
+// filter; nilai SP2D diambil apa adanya (SIPD mengulang nilai SP2D utuh di
+// setiap baris rekening, jadi MAX, bukan SUM). Untuk LS keduanya sama kalau
+// tidak ada filter rekening/sub kegiatan. Untuk UP/GU/TU, baris di bawah satu
+// SP2D adalah TBP yang dibelanjakan dari uang SP2D itu — bisa lintas bulan
+// dan lintas unit, dan jumlahnya tidak harus sama dengan nilai SP2D.
+const KOLOM_URUT_SP2D = {
+  nomor_sp2d: 'nomor_sp2d',
+  tanggal_sp2d: 'tanggal_sp2d',
+  dokumen: 'dokumen',
+  baris: 'baris',
+  nilai: 'nilai',
+  nilai_sp2d: 'nilai_sp2d',
+}
+
+router.get('/per-sp2d', async (c) => {
+  const tahun_id = await idTahun(c.req.query('tahun'))
+  if (!tahun_id) return c.json({ data: [], total: 0, page: 1, pageSize: 50, ringkasan: null })
+
+  const f = bangunFilter(c)
+  const page = Math.max(1, Number(c.req.query('page')) || 1)
+  const pageSize = Math.min(500, Math.max(1, Number(c.req.query('pageSize')) || 50))
+
+  const kolom = KOLOM_URUT_SP2D[String(c.req.query('sortBy') || '')]
+  const arah = String(c.req.query('sortDir') || '').toLowerCase() === 'asc' ? 'ASC' : 'DESC'
+  const urut = kolom ? `${kolom} ${arah}, nomor_sp2d` : 'tanggal_sp2d, nomor_sp2d'
+
+  const where = `WHERE dr.tahun_id = ? AND (${SP2D_ADA})${f.sql}`
+  const [[jumlah]] = await db.query(
+    `SELECT COUNT(*) AS total, COALESCE(SUM(nilai_sp2d), 0) AS nilai_sp2d
+     FROM (
+       SELECT MAX(dr.nilai_sp2d) AS nilai_sp2d
+       FROM dokumen_realisasi dr ${where}
+       GROUP BY dr.nomor_sp2d
+     ) x`,
+    [tahun_id, ...f.params]
+  )
+
+  const [rows] = await db.query(
+    `SELECT dr.nomor_sp2d,
+       DATE_FORMAT(MAX(dr.tanggal_sp2d), '%Y-%m-%d') AS tanggal_sp2d,
+       GROUP_CONCAT(DISTINCT dr.jenis_transaksi ORDER BY dr.jenis_transaksi SEPARATOR ', ') AS jenis_transaksi,
+       GROUP_CONCAT(DISTINCT dr.jenis_dokumen ORDER BY dr.jenis_dokumen SEPARATOR ', ') AS jenis_dokumen,
+       COUNT(DISTINCT dr.kode_sub_skpd) AS unit,
+       MIN(dr.kode_sub_skpd) AS kode_sub_skpd,
+       MIN(COALESCE(dr.nama_sub_skpd, dr.nama_skpd)) AS nama_sub_skpd,
+       COUNT(DISTINCT dr.nomor_dokumen) AS dokumen,
+       COUNT(*) AS baris,
+       COALESCE(SUM(dr.nilai_realisasi), 0) AS nilai,
+       MAX(dr.nilai_sp2d) AS nilai_sp2d,
+       CASE WHEN COUNT(DISTINCT dr.nomor_dokumen) = 1 THEN MAX(dr.keterangan_dokumen) END AS keterangan
+     FROM dokumen_realisasi dr ${where}
+     GROUP BY dr.nomor_sp2d
+     ORDER BY ${urut}
+     LIMIT ? OFFSET ?`,
+    [tahun_id, ...f.params, pageSize, (page - 1) * pageSize]
+  )
+
+  // Ringkasan tetap per dokumen (semua baris yang lolos filter, termasuk yang
+  // belum SP2D), supaya angka di kartu filter tidak berubah saat ganti tampilan.
+  const agg = await ringkasanDokumen(tahun_id, f)
+
+  return c.json({
+    data: rows.map(r => ({
+      ...r,
+      unit: Number(r.unit),
+      dokumen: Number(r.dokumen),
+      baris: Number(r.baris),
+      nilai: Number(r.nilai) || 0,
+      nilai_sp2d: Number(r.nilai_sp2d) || 0,
+    })),
+    total: Number(jumlah.total) || 0,
+    totalNilaiSp2d: Number(jumlah.nilai_sp2d) || 0,
+    page,
+    pageSize,
+    ringkasan: bentukRingkasan(agg),
   })
 })
 
@@ -190,8 +287,8 @@ router.get('/opsi', async (c) => {
   )
   const [bulan] = await db.query(
     `SELECT bulan, COUNT(*) AS jumlah,
-       DATE_FORMAT(MIN(tanggal_dokumen), '%Y-%m-%d') AS tanggal_min,
-       DATE_FORMAT(MAX(tanggal_dokumen), '%Y-%m-%d') AS tanggal_max
+       DATE_FORMAT(MIN(tanggal_sp2d), '%Y-%m-%d') AS tanggal_min,
+       DATE_FORMAT(MAX(tanggal_sp2d), '%Y-%m-%d') AS tanggal_max
      FROM dokumen_realisasi WHERE tahun_id = ? AND bulan IS NOT NULL
      GROUP BY bulan ORDER BY bulan`,
     [tahun_id]
@@ -410,7 +507,7 @@ router.get('/ekspor', async (c) => {
   const [rows] = await db.query(
     `SELECT dr.bulan, dr.kode_skpd, dr.nama_skpd, dr.kode_sub_skpd, dr.nama_sub_skpd,
        dr.kode_sub_kegiatan, dr.nama_sub_kegiatan, dr.kode_rekening, dr.nama_rekening,
-       dr.jenis_dokumen, dr.nomor_dokumen,
+       dr.jenis_dokumen, dr.jenis_transaksi, dr.nomor_dokumen,
        DATE_FORMAT(dr.tanggal_dokumen, '%Y-%m-%d') AS tanggal_dokumen,
        dr.keterangan_dokumen, dr.nilai_realisasi, dr.nomor_sp2d,
        DATE_FORMAT(dr.tanggal_sp2d, '%Y-%m-%d') AS tanggal_sp2d,

@@ -17,7 +17,7 @@ const tahun = computed(() => route.params.tahun)
 // memang sudah ditarik sekaligus saat halaman dibuka.
 const filter = ref({
   kodeSkpd: '',
-  kodeSubKegiatan: '',
+  kodeSubKegiatan: [], // bisa lebih dari satu
   kodeRekening: '',
   sumberDana: '',
   paketKelompok: '',
@@ -28,7 +28,29 @@ function getCellText(val) {
   if (val == null) return null
   if (typeof val === 'object' && val.richText) return val.richText.map(r => r.text).join('')
   if (typeof val === 'object' && val.text) return val.text
+  if (typeof val === 'object' && 'result' in val) return val.result == null ? null : String(val.result)
   return String(val)
+}
+
+// Header dibandingkan dalam huruf besar. Format "Rekap Rekening Belanja per
+// Paket/Kelompok" memakai nama kolom lain — dipetakan ke nama kolom format lama
+// yang dikenal server (ANGGARAN_FIELD_MAP di api/src/routes/sync.js).
+const normalHeader = (s) => String(s ?? '').trim().replace(/\s+/g, ' ').toUpperCase()
+const HEADER_ALIAS = {
+  'KODE PERANGKAT DAERAH': 'KODE SKPD',
+  'PERANGKAT DAERAH': 'NAMA SKPD',
+  'KODE UNIT': 'KODE SUB UNIT',
+  'UNIT': 'NAMA SUB UNIT',
+  'URUSAN': 'NAMA URUSAN',
+  'BIDANG URUSAN': 'NAMA BIDANG URUSAN',
+  'PROGRAM': 'NAMA PROGRAM',
+  'KEGIATAN': 'NAMA KEGIATAN',
+  'SUB KEGIATAN': 'NAMA SUB KEGIATAN',
+  'SUMBER DANA': 'NAMA SUMBER DANA',
+  'KODE AKUN': 'KODE REKENING',
+  'AKUN': 'NAMA REKENING',
+  'JUMLAH (RP)': 'PAGU',
+  'JUMLAH': 'PAGU',
 }
 
 async function load() {
@@ -82,9 +104,10 @@ const filtered = computed(() => {
   // Multi-search: beberapa istilah dipisah koma = OR. Baris tampil jika cocok
   // salah satu istilah. mis. "0060, 0059, listrik" -> semua yang cocok muncul.
   const terms = f.q.toLowerCase().split(',').map(t => t.trim()).filter(Boolean)
+  const subKeg = new Set(f.kodeSubKegiatan)
   return rawData.value.filter(r => {
     if (f.kodeSkpd && (r.kode_sub_unit || '').trim() !== f.kodeSkpd) return false
-    if (f.kodeSubKegiatan && (r.kode_sub_kegiatan || '').trim() !== f.kodeSubKegiatan) return false
+    if (subKeg.size && !subKeg.has((r.kode_sub_kegiatan || '').trim())) return false
     if (f.kodeRekening && (r.kode_rekening || '').trim() !== f.kodeRekening) return false
     if (f.paketKelompok && (r.paket_kelompok || '').trim() !== f.paketKelompok) return false
     if (f.sumberDana && (r.nama_sumber_dana || '').trim() !== f.sumberDana) return false
@@ -100,11 +123,11 @@ const filtered = computed(() => {
 
 const adaFilter = computed(() => {
   const f = filter.value
-  return !!(f.kodeSkpd || f.kodeSubKegiatan || f.kodeRekening || f.sumberDana || f.paketKelompok || f.q.trim())
+  return !!(f.kodeSkpd || f.kodeSubKegiatan.length || f.kodeRekening || f.sumberDana || f.paketKelompok || f.q.trim())
 })
 
 function resetFilter() {
-  filter.value = { kodeSkpd: '', kodeSubKegiatan: '', kodeRekening: '', sumberDana: '', paketKelompok: '', q: '' }
+  filter.value = { kodeSkpd: '', kodeSubKegiatan: [], kodeRekening: '', sumberDana: '', paketKelompok: '', q: '' }
 }
 
 function labelKode(o) {
@@ -157,29 +180,61 @@ async function handleFileImport(uploadFile) {
     return false
   }
 
-  // Ambil header dari row 1, simpan exact string sebagai key
+  // Header dicari di beberapa baris teratas: format lama di baris 1, format
+  // "Rekap Rekening Belanja per Paket/Kelompok" di baris 4 (sesudah 3 baris judul).
+  let barisHeader = 0
   const colMap = {}
-  ws.getRow(1).eachCell((cell, colNum) => {
-    const key = String(cell.value ?? '').trim()
-    if (key) colMap[key] = colNum
-  })
+  for (let n = 1; n <= Math.min(ws.rowCount, 15) && !barisHeader; n++) {
+    const peta = {}
+    ws.getRow(n).eachCell((cell, colNum) => {
+      const key = HEADER_ALIAS[normalHeader(getCellText(cell.value))] || normalHeader(getCellText(cell.value))
+      if (key && !peta[key]) peta[key] = colNum
+    })
+    if (peta['KODE REKENING']) {
+      barisHeader = n
+      Object.assign(colMap, peta)
+    }
+  }
 
-  if (!colMap['KODE REKENING']) {
-    ElMessage.error('Kolom "KODE REKENING" tidak ditemukan. Pastikan file adalah rekap anggaran yang benar.')
+  if (!barisHeader) {
+    ElMessage.error('Kolom "KODE REKENING"/"Kode Akun" tidak ditemukan. Pastikan file adalah rekap anggaran yang benar.')
     return false
+  }
+
+  // Format baru tidak punya kolom TAHUN; ambil dari judul "TAHUN ANGGARAN 2027".
+  let tahunFile = null
+  if (!colMap['TAHUN']) {
+    for (let n = 1; n < barisHeader && !tahunFile; n++) {
+      ws.getRow(n).eachCell(cell => {
+        const m = /TAHUN ANGGARAN\s+(\d{4})/i.exec(getCellText(cell.value) || '')
+        if (m) tahunFile = m[1]
+      })
+    }
+    if (tahunFile && String(tahunFile) !== String(tahun.value)) {
+      try {
+        await ElMessageBox.confirm(
+          `File ini untuk Tahun Anggaran ${tahunFile}, sedangkan halaman ini tahun ${tahun.value}. Tetap import?`,
+          'Tahun berbeda',
+          { type: 'warning', confirmButtonText: 'Tetap Import', cancelButtonText: 'Batal' }
+        )
+      } catch {
+        return false
+      }
+    }
   }
 
   const rows = []
   ws.eachRow((row, rowNum) => {
-    if (rowNum === 1) return
-    // Skip baris hierarchy (tanpa kode rekening)
-    const kodeRek = getCellText(row.getCell(colMap['KODE REKENING']).value)
-    if (!kodeRek) return
+    if (rowNum <= barisHeader) return
+    // Lewati baris hierarki (tanpa kode rekening) dan baris "Jumlah" di akhir.
+    const kodeRek = getCellText(row.getCell(colMap['KODE REKENING']).value)?.trim()
+    if (!kodeRek || !/^\d/.test(kodeRek)) return
 
     const obj = {}
     Object.entries(colMap).forEach(([header, colNum]) => {
       obj[header] = getCellText(row.getCell(colNum).value)
     })
+    if (!obj['TAHUN'] && tahunFile) obj['TAHUN'] = tahunFile
     rows.push(obj)
   })
 
@@ -270,8 +325,9 @@ async function clearData() {
           <el-select
             v-model="filter.kodeSubKegiatan"
             placeholder="Semua sub kegiatan"
+            multiple collapse-tags collapse-tags-tooltip :max-collapse-tags="1"
             clearable filterable
-            style="width:300px;"
+            style="width:340px;"
           >
             <el-option
               v-for="o in opsi.subKegiatan"
@@ -386,11 +442,7 @@ async function clearData() {
         :header-cell-style="{ background:'#f5f7fa', color:'#606266', fontSize:'12px', fontWeight:'600' }"
       >
         <el-table-column type="index" :index="(currentPage - 1) * pageSize + 1" label="No" width="55" align="center" />
-        <el-table-column label="Kode Sub Unit" prop="kode_sub_unit" width="200">
-          <template #default="{ row }">
-            <span style="font-family:monospace; font-size:11px; color:#606266;">{{ row.kode_sub_unit }}</span>
-          </template>
-        </el-table-column>
+        <el-table-column label="Sub Unit" prop="nama_sub_unit" min-width="180" show-overflow-tooltip />
         <el-table-column label="Kode Sub Kegiatan" prop="kode_sub_kegiatan" width="170">
           <template #default="{ row }">
             <span style="font-family:monospace; font-size:11px; color:#606266;">{{ row.kode_sub_kegiatan }}</span>

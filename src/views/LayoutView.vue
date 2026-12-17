@@ -3,7 +3,7 @@ import { computed } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { useAuthStore } from '../stores/auth'
 import { useTahunStore } from '../stores/tahun'
-import { HomeFilled, DataAnalysis, Document, FolderOpened, WarningFilled, TrendCharts, PieChart, Histogram, Tickets, Wallet, Notebook, Calendar, UserFilled, OfficeBuilding, CircleCheck, Finished, List, FirstAidKit } from '@element-plus/icons-vue'
+import { HomeFilled, DataAnalysis, Document, FolderOpened, WarningFilled, TrendCharts, PieChart, Histogram, Tickets, Wallet, Notebook, Calendar, UserFilled, OfficeBuilding, CircleCheck, Finished, List, FirstAidKit, ScaleToOriginal } from '@element-plus/icons-vue'
 
 const router = useRouter()
 const route = useRoute()
@@ -245,6 +245,14 @@ function goHome() {
               <el-menu-item :index="`/tahun/${tahun}/cek-apbd/puskesmas`">
                 <el-icon><FirstAidKit /></el-icon>
                 <span>Puskesmas</span>
+              </el-menu-item>
+              <el-menu-item :index="`/tahun/${tahun}/cek-apbd/proporsi`">
+                <el-icon><ScaleToOriginal /></el-icon>
+                <span>Proporsi Pagu OPD</span>
+              </el-menu-item>
+              <el-menu-item :index="`/tahun/${tahun}/cek-apbd/modal-penunjang`">
+                <el-icon><OfficeBuilding /></el-icon>
+                <span>Modal di Penunjang</span>
               </el-menu-item>
             </el-sub-menu>
 

@@ -5,6 +5,7 @@ import {
   GRUP, ITEM, petakanBaris, sdTerpetakan, statusItem,
   KOLOM_PUSKESMAS, POLA_PUSKESMAS, kolomPuskesmas,
 } from '../utils/cekApbd.js'
+import { KELAS_BELANJA, rangkumProporsi, programPenunjang } from '../utils/proporsiPagu.js'
 
 const router = new Hono()
 router.use('*', requireAuth)
@@ -210,6 +211,77 @@ router.get('/puskesmas', async (c) => {
     .sort((a, b) => String(a.kodeSubUnit).localeCompare(String(b.kodeSubUnit), 'id', { numeric: true }))
 
   return c.json({ kolom: KOLOM_PUSKESMAS.map(({ kunci, label }) => ({ kunci, label })), baris })
+})
+
+// Proporsi pagu per Unit SKPD: pagu dana umum dibanding acuan (400 jt / kecamatan
+// 350 jt), dan porsi program penunjang (kesekretariatan) vs program teknis
+// (tugas dan fungsi). Persentase dihitung di halaman.
+router.get('/proporsi', async (c) => {
+  const kelas = KELAS_BELANJA.map(({ kunci, label, kecualikan }) => ({ kunci, label, kecualikan }))
+  const id = await tahunId(c.req.query('tahun'))
+  if (!id) return c.json({ kelas, opd: [] })
+
+  const [rows] = await db.query(
+    `SELECT kode_skpd, nama_skpd, kode_sub_unit, nama_sub_unit, kode_program, nama_program,
+            kode_kegiatan, nama_kegiatan, kode_sub_kegiatan, nama_sub_kegiatan,
+            kode_rekening, nama_rekening, nama_sumber_dana, SUM(pagu) AS pagu
+     FROM anggaran_rekap
+     WHERE tahun_id = ?
+     GROUP BY kode_skpd, nama_skpd, kode_sub_unit, nama_sub_unit, kode_program, nama_program,
+              kode_kegiatan, nama_kegiatan, kode_sub_kegiatan, nama_sub_kegiatan,
+              kode_rekening, nama_rekening, nama_sumber_dana`,
+    [id]
+  )
+  return c.json({ kelas, opd: rangkumProporsi(rows) })
+})
+
+// Belanja modal (5.2) yang masih dianggarkan di Program Penunjang Urusan
+// Pemerintahan Daerah (kode program X.XX.01) — per Unit SKPD, semua sumber dana.
+// Rincian per sub kegiatan × rekening × sumber dana.
+router.get('/modal-penunjang', async (c) => {
+  const id = await tahunId(c.req.query('tahun'))
+  if (!id) return c.json({ opd: [] })
+
+  const [rows] = await db.query(
+    `SELECT kode_skpd, nama_skpd, kode_sub_unit, nama_sub_unit, kode_program, nama_program,
+            kode_sub_kegiatan, nama_sub_kegiatan, kode_rekening, nama_rekening,
+            kode_sumber_dana, nama_sumber_dana, SUM(pagu) AS pagu
+     FROM anggaran_rekap
+     WHERE tahun_id = ? AND kode_rekening LIKE '5.2.%'
+     GROUP BY kode_skpd, nama_skpd, kode_sub_unit, nama_sub_unit, kode_program, nama_program,
+              kode_sub_kegiatan, nama_sub_kegiatan, kode_rekening, nama_rekening,
+              kode_sumber_dana, nama_sumber_dana`,
+    [id]
+  )
+
+  const urut = (a, b) => String(a).localeCompare(String(b), 'id', { numeric: true })
+  const opd = new Map()
+  for (const r of rows) {
+    const pagu = num(r.pagu)
+    if (!pagu || !programPenunjang(r.kode_program, r.nama_program)) continue
+    const kode = r.kode_sub_unit || r.kode_skpd
+    let o = opd.get(kode)
+    if (!o) {
+      o = { kode, nama: r.nama_sub_unit || r.nama_skpd, kodeSkpd: r.kode_skpd, namaSkpd: r.nama_skpd, pagu: 0, rincian: [] }
+      opd.set(kode, o)
+    }
+    o.pagu += pagu
+    o.rincian.push({
+      kodeSubKegiatan: r.kode_sub_kegiatan, namaSubKegiatan: r.nama_sub_kegiatan,
+      kodeRekening: r.kode_rekening, namaRekening: r.nama_rekening,
+      kodeSumberDana: r.kode_sumber_dana, namaSumberDana: String(r.nama_sumber_dana ?? '').trim(),
+      pagu,
+    })
+  }
+
+  const hasil = [...opd.values()]
+    .map(o => ({
+      ...o,
+      jumlahSubKegiatan: new Set(o.rincian.map(r => r.kodeSubKegiatan)).size,
+      rincian: o.rincian.sort((a, b) => urut(a.kodeSubKegiatan, b.kodeSubKegiatan) || urut(a.kodeRekening, b.kodeRekening)),
+    }))
+    .sort((a, b) => urut(a.kode, b.kode))
+  return c.json({ opd: hasil })
 })
 
 // Simpan sekumpulan nilai acuan sekaligus. nilai null/'' = hapus (kembali ke

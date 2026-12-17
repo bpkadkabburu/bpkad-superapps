@@ -180,6 +180,18 @@ const routes = [
             meta: { requiresSkpdSync: true }
           },
           {
+            path: 'cek-apbd/proporsi',
+            name: 'CekApbdProporsi',
+            component: () => import('../views/CekApbdProporsiView.vue'),
+            meta: { requiresSkpdSync: true }
+          },
+          {
+            path: 'cek-apbd/modal-penunjang',
+            name: 'CekApbdModalPenunjang',
+            component: () => import('../views/CekApbdModalPenunjangView.vue'),
+            meta: { requiresSkpdSync: true }
+          },
+          {
             path: 'efisiensi',
             name: 'EfisiensiBelanja',
             component: () => import('../views/EfisiensiBelanjaView.vue'),

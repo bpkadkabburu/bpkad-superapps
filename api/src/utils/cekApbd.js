@@ -121,7 +121,7 @@ export const ITEM = [
 
 // Sumber dana bebas (tidak di-earmark) yang tidak perlu dilaporkan sebagai
 // "belum terpetakan" — kalau ikut, daftar itu tenggelam oleh ribuan baris DAU.
-const SD_BEBAS = /^Dana Alokasi Umum( \(DAU\))?$/i
+export const SD_BEBAS = /^Dana Alokasi Umum( \(DAU\))?$/i
 
 const bersih = (s) => String(s ?? '').trim()
 

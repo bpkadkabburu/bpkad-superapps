@@ -42,6 +42,11 @@ const filter = ref(FILTER_KOSONG())
 // Urutan daftar dokumen dikerjakan di server, karena datanya dipaginasi.
 const urut = ref({ by: '', dir: '' })
 
+// Tampilan daftar: 'rekening' = satu baris per rekening dokumen (bentuk asli
+// SIPD), 'sp2d' = satu baris per nomor SP2D dengan nilainya dijumlahkan.
+const modeTabel = ref('rekening')
+const totalNilaiSp2d = ref(0)
+
 const rows = ref([])
 const total = ref(0)
 const ringkasan = ref(null)
@@ -81,7 +86,10 @@ function paramsFilter() {
 async function loadTabel() {
   loadingTabel.value = true
   try {
-    const { data } = await api.get('/sumber-data/dokumen-realisasi', {
+    const url = modeTabel.value === 'sp2d'
+      ? '/sumber-data/dokumen-realisasi/per-sp2d'
+      : '/sumber-data/dokumen-realisasi'
+    const { data } = await api.get(url, {
       params: {
         ...paramsFilter(),
         page: currentPage.value,
@@ -91,10 +99,12 @@ async function loadTabel() {
     })
     rows.value = data.data || []
     total.value = data.total || 0
+    totalNilaiSp2d.value = data.totalNilaiSp2d || 0
     ringkasan.value = data.ringkasan
   } catch {
     rows.value = []
     total.value = 0
+    totalNilaiSp2d.value = 0
     ringkasan.value = null
   } finally {
     loadingTabel.value = false
@@ -163,6 +173,22 @@ watch(() => filter.value.q, () => {
   timerCari = setTimeout(() => { currentPage.value = 1; loadRekap(); loadTabel() }, 350)
 })
 watch([currentPage, pageSize], loadTabel)
+
+// Kolom urut kedua tampilan berbeda, jadi urutan dikosongkan saat berganti.
+// Baris lama juga dikosongkan supaya tabel baru tidak sempat menampilkan
+// data berbentuk tampilan sebelumnya.
+watch(modeTabel, () => {
+  urut.value = { by: '', dir: '' }
+  rows.value = []
+  if (currentPage.value !== 1) currentPage.value = 1 // watcher halaman yang memuat
+  else loadTabel()
+})
+
+// Klik satu SP2D: kembali ke tampilan per rekening, disaring nomor SP2D itu.
+function lihatRincianSp2d(row) {
+  filter.value.q = row.nomor_sp2d
+  modeTabel.value = 'rekening'
+}
 
 const adaFilter = computed(() => {
   const f = filter.value
@@ -448,6 +474,57 @@ function sheetDokumen(wb, data) {
   return ws
 }
 
+// Satu baris per SP2D. Nilai SP2D diambil sekali per SP2D (SIPD mengulangnya
+// di tiap baris rekening), nilai realisasi dijumlah dari baris yang diekspor.
+function sheetPerSp2d(wb, data) {
+  const grup = new Map()
+  for (const r of data) {
+    const nomor = String(r.nomor_sp2d || '').trim()
+    if (!nomor || ['-', 'null'].includes(nomor.toLowerCase())) continue
+    let g = grup.get(nomor)
+    if (!g) {
+      g = { nomor, tgl: r.tanggal_sp2d, unit: new Map(), trx: new Set(), dok: new Set(),
+        ket: new Set(), baris: 0, nilai: 0, nilaiSp2d: 0 }
+      grup.set(nomor, g)
+    }
+    g.unit.set(r.kode_sub_skpd, r.nama_sub_skpd || r.nama_skpd || '')
+    if (r.jenis_transaksi) g.trx.add(r.jenis_transaksi)
+    g.dok.add(r.nomor_dokumen)
+    g.ket.add(r.keterangan_dokumen || '')
+    g.baris++
+    g.nilai += Number(r.nilai_realisasi) || 0
+    g.nilaiSp2d = Math.max(g.nilaiSp2d, Number(r.nilai_sp2d) || 0)
+  }
+
+  const ws = wb.addWorksheet('Per SP2D')
+  ws.columns = [
+    { header: 'No', key: 'no', width: 7 },
+    { header: 'Nomor SP2D', key: 'nomor', width: 30 },
+    { header: 'Tanggal SP2D', key: 'tgl', width: 14 },
+    { header: 'Transaksi', key: 'trx', width: 10 },
+    { header: 'Kode Unit SKPD', key: 'kodeUnit', width: 24 },
+    { header: 'Nama Unit SKPD', key: 'namaUnit', width: 32 },
+    { header: 'Dokumen', key: 'dok', width: 10 },
+    { header: 'Baris Rekening', key: 'baris', width: 10 },
+    { header: 'Nilai Realisasi', key: 'nilai', width: 18 },
+    { header: 'Nilai SP2D', key: 'nilaiSp2d', width: 18 },
+    { header: 'Keterangan', key: 'ket', width: 50 },
+  ]
+  const urutan = [...grup.values()].sort((a, b) =>
+    String(a.tgl || '').localeCompare(String(b.tgl || '')) || a.nomor.localeCompare(b.nomor))
+  urutan.forEach((g, i) => {
+    const [kodeUnit, namaUnit] = g.unit.size === 1 ? [...g.unit.entries()][0] : ['', `${g.unit.size} unit`]
+    ws.addRow({
+      no: i + 1, nomor: g.nomor, tgl: keTanggal(g.tgl), trx: [...g.trx].join(', '),
+      kodeUnit, namaUnit, dok: g.dok.size, baris: g.baris,
+      nilai: g.nilai, nilaiSp2d: g.nilaiSp2d,
+      ket: g.dok.size === 1 ? [...g.ket][0].trim() : '',
+    })
+  })
+  rapikanSheet(ws, ['nilai', 'nilaiSp2d'], ['tgl'])
+  return ws
+}
+
 function sheetRekapRekening(wb) {
   const ws = wb.addWorksheet('Rekap Rekening')
   ws.columns = [
@@ -531,6 +608,7 @@ async function exportExcel() {
     const wb = new ExcelJS.Workbook()
     sheetInfo(wb, dokumen.length)
     sheetDokumen(wb, dokumen)
+    sheetPerSp2d(wb, dokumen)
     if (barisRekap.value.length) sheetRekapRekening(wb)
     if (barisMatriks.value.length) sheetKelengkapan(wb)
 
@@ -677,8 +755,8 @@ const adaData = computed(() => total.value > 0 || adaFilter.value || (kelengkapa
             value-format="YYYY-MM-DD"
             format="DD MMM YYYY"
             range-separator="s/d"
-            start-placeholder="Tgl awal"
-            end-placeholder="Tgl akhir"
+            start-placeholder="Tgl SP2D awal"
+            end-placeholder="Tgl SP2D akhir"
             :shortcuts="PINTASAN_TANGGAL"
             clearable
             style="width:260px;"
@@ -760,7 +838,7 @@ const adaData = computed(() => total.value > 0 || adaFilter.value || (kelengkapa
           Bulan yang sama sekali belum diimport tidak dihitung sebagai kekurangan. Klik sel untuk melihat rinciannya.
           <template v-if="filter.tanggal?.[0] || filter.tanggal?.[1]">
             <br><strong style="color:#e6a23c;">Batas tanggal aktif ({{ labelPeriode }})</strong> — sel hanya menghitung
-            dokumen dalam rentang itu, jadi bulan di luar rentang wajar terlihat kosong.
+            dokumen yang tanggal SP2D-nya dalam rentang itu (yang belum SP2D tidak ikut), jadi bulan di luar rentang wajar terlihat kosong.
           </template>
         </p>
 
@@ -922,7 +1000,19 @@ const adaData = computed(() => total.value > 0 || adaFilter.value || (kelengkapa
       </el-card>
 
       <!-- Daftar dokumen -->
+      <div style="display:flex; align-items:center; gap:12px; flex-wrap:wrap; margin-bottom:10px;">
+        <el-radio-group v-model="modeTabel" size="small">
+          <el-radio-button value="rekening">Per rekening</el-radio-button>
+          <el-radio-button value="sp2d">Per SP2D</el-radio-button>
+        </el-radio-group>
+        <span v-if="modeTabel === 'sp2d'" style="font-size:12px; color:#909399;">
+          <strong>{{ total.toLocaleString('id-ID') }}</strong> SP2D &bull; nilai SP2D {{ formatRp(totalNilaiSp2d) }}.
+          Dokumen yang belum SP2D tidak tampil di sini. Tombol Rincian membuka rekening-rekening di SP2D itu.
+        </span>
+      </div>
+
       <el-table
+        v-if="modeTabel === 'rekening'"
         v-loading="loadingTabel"
         :data="rows"
         border
@@ -961,7 +1051,9 @@ const adaData = computed(() => total.value > 0 || adaFilter.value || (kelengkapa
             <el-tag size="small" type="info">{{ row.jenis_dokumen }}</el-tag>
           </template>
         </el-table-column>
-        <el-table-column label="Tanggal Dokumen" prop="tanggal_dokumen" width="150" sortable="custom" />
+        <el-table-column label="Tanggal Dokumen" prop="tanggal_dokumen" width="150" sortable="custom">
+          <template #default="{ row }">{{ formatTanggal(row.tanggal_dokumen) || '—' }}</template>
+        </el-table-column>
         <el-table-column label="Keterangan" prop="keterangan_dokumen" min-width="200" show-overflow-tooltip />
         <el-table-column label="Nilai Realisasi" prop="nilai_realisasi" width="170" align="right" sortable="custom">
           <template #default="{ row }">
@@ -973,6 +1065,82 @@ const adaData = computed(() => total.value > 0 || adaFilter.value || (kelengkapa
         <el-table-column label="Nomor SP2D" prop="nomor_sp2d" width="220" show-overflow-tooltip>
           <template #default="{ row }">
             <span style="font-family:monospace; font-size:11px; color:#606266;">{{ row.nomor_sp2d || '—' }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="Tanggal SP2D" prop="tanggal_sp2d" width="140" sortable="custom">
+          <template #default="{ row }">{{ formatTanggal(row.tanggal_sp2d) || '—' }}</template>
+        </el-table-column>
+      </el-table>
+
+      <!-- Per SP2D: nilai realisasi dijumlah dari baris yang lolos filter, nilai
+           SP2D utuh dari SIPD. Untuk LS tanpa filter rekening keduanya sama;
+           untuk UP/GU/TU baris di bawahnya adalah TBP yang dibelanjakan dari
+           uang SP2D itu, jadi wajar berbeda. -->
+      <el-table
+        v-else
+        v-loading="loadingTabel"
+        :data="rows"
+        border
+        stripe
+        size="small"
+        style="width:100%;"
+        :header-cell-style="{ background:'#f5f7fa', color:'#606266', fontSize:'12px', fontWeight:'600' }"
+        @sort-change="gantiUrutan"
+      >
+        <el-table-column type="index" :index="(currentPage - 1) * pageSize + 1" label="No" width="55" align="center" />
+        <el-table-column label="Nomor SP2D" prop="nomor_sp2d" min-width="250" sortable="custom">
+          <template #default="{ row }">
+            <span style="font-family:monospace; font-size:11px; color:#606266;">{{ row.nomor_sp2d }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="Tanggal SP2D" prop="tanggal_sp2d" width="130" sortable="custom">
+          <template #default="{ row }">{{ formatTanggal(row.tanggal_sp2d) || '—' }}</template>
+        </el-table-column>
+        <el-table-column label="Transaksi" prop="jenis_transaksi" width="90" align="center">
+          <template #default="{ row }">
+            <el-tag size="small" type="info">{{ row.jenis_transaksi || '—' }}</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="Unit SKPD" min-width="180" show-overflow-tooltip>
+          <template #default="{ row }">
+            <template v-if="row.unit === 1">
+              <div style="font-size:12px;">{{ row.nama_sub_skpd }}</div>
+              <div style="font-family:monospace; font-size:10px; color:#c0c4cc;">{{ row.kode_sub_skpd }}</div>
+            </template>
+            <span v-else style="font-size:12px; color:#909399;">{{ row.unit }} unit</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="Dokumen" prop="dokumen" width="95" align="center" sortable="custom" />
+        <el-table-column label="Rekening" prop="baris" width="95" align="center" sortable="custom" />
+        <el-table-column label="Keterangan" prop="keterangan" min-width="220" show-overflow-tooltip>
+          <template #default="{ row }">
+            <span v-if="row.keterangan">{{ row.keterangan }}</span>
+            <span v-else style="color:#c0c4cc;">{{ row.dokumen }} dokumen</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="Nilai Realisasi" prop="nilai" width="170" align="right" sortable="custom">
+          <template #default="{ row }">
+            <span style="font-family:monospace; font-size:12px; font-variant-numeric:tabular-nums;">
+              {{ Number(row.nilai).toLocaleString('id-ID') }}
+            </span>
+          </template>
+        </el-table-column>
+        <el-table-column label="Nilai SP2D" prop="nilai_sp2d" width="170" align="right" sortable="custom">
+          <template #default="{ row }">
+            <el-tooltip v-if="Math.abs(row.nilai - row.nilai_sp2d) >= 1" placement="top"
+              :content="`Selisih dengan realisasi yang tampil: ${formatRp(row.nilai_sp2d - row.nilai)}`">
+              <span style="font-family:monospace; font-size:12px; font-variant-numeric:tabular-nums; color:#e6a23c;">
+                {{ Number(row.nilai_sp2d).toLocaleString('id-ID') }}
+              </span>
+            </el-tooltip>
+            <span v-else style="font-family:monospace; font-size:12px; font-variant-numeric:tabular-nums;">
+              {{ Number(row.nilai_sp2d).toLocaleString('id-ID') }}
+            </span>
+          </template>
+        </el-table-column>
+        <el-table-column label="" width="80" align="center">
+          <template #default="{ row }">
+            <el-button size="small" text type="primary" @click="lihatRincianSp2d(row)">Rincian</el-button>
           </template>
         </el-table-column>
       </el-table>

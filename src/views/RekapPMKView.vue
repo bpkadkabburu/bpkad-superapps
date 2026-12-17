@@ -14,6 +14,8 @@ const results = ref([])
 const openBidang = ref([])
 // Kata kunci pencarian per bidang: { [namaBidang]: string }
 const searchByBidang = reactive({})
+// Pencarian terpisah untuk tabel rekap per sub kegiatan.
+const searchSubKegByBidang = reactive({})
 
 async function load() {
   loading.value = true
@@ -66,6 +68,29 @@ function gabungPerNamaPaket(rows) {
   return [...map.values()].map(({ _jenis, ...g }) => ({ ...g, jenisPaket: [..._jenis].join(' / ') }))
 }
 
+// Rekap per sub kegiatan: satu baris per OPD × sub kegiatan, semua sumber dana
+// dan paket/kelompok di bawahnya dijumlah. OPD tetap dipisah, karena sub
+// kegiatan yang sama bisa dianggarkan di beberapa unit (mis. tiap puskesmas).
+function rekapPerSubKeg(rows) {
+  const map = new Map()
+  for (const row of rows) {
+    const key = `${row.namaOPD}||${row.kode}`
+    let g = map.get(key)
+    if (!g) {
+      g = { namaOPD: row.namaOPD, kode: row.kode, subKegiatan: row.subKegiatan,
+        totalPagu: 0, _sd: new Set(), jumlahPaket: 0 }
+      map.set(key, g)
+    }
+    g.totalPagu += row.paguIndikatif
+    g._sd.add(row.sumberDana)
+    g.jumlahPaket++
+  }
+  return [...map.values()]
+    .map(({ _sd, ...g }) => ({ ...g, sumberDana: [..._sd].sort((a, b) => a.localeCompare(b, 'id')).join('; ') }))
+    .sort((a, b) => a.namaOPD.localeCompare(b.namaOPD, 'id')
+      || String(a.kode).localeCompare(String(b.kode), 'id', { numeric: true }))
+}
+
 // Satu kartu per bidang. Sebaran, breakdown, & total memakai data penuh bidang.
 const bidangCards = computed(() => {
   const cards = []
@@ -93,6 +118,7 @@ const bidangCards = computed(() => {
     cards.push({
       bidang,
       total,
+      perSubKegList: rekapPerSubKeg(detailList),
       allRows: detailList,
       allCount: detailList.length,
       perSDList: Array.from(perSD.values()).sort((a, b) => b.totalPagu - a.totalPagu),
@@ -116,6 +142,17 @@ function detailRows(info) {
     r.kode?.toLowerCase().includes(q) ||
     r.subKegiatan?.toLowerCase().includes(q) ||
     r.namaPaket?.toLowerCase().includes(q) ||
+    r.namaOPD?.toLowerCase().includes(q) ||
+    r.sumberDana?.toLowerCase().includes(q)
+  )
+}
+
+function subKegRows(info) {
+  const q = (searchSubKegByBidang[info.bidang] || '').trim().toLowerCase()
+  if (!q) return info.perSubKegList
+  return info.perSubKegList.filter(r =>
+    r.kode?.toLowerCase().includes(q) ||
+    r.subKegiatan?.toLowerCase().includes(q) ||
     r.namaOPD?.toLowerCase().includes(q) ||
     r.sumberDana?.toLowerCase().includes(q)
   )
@@ -180,7 +217,24 @@ async function exportExcelBidang(info) {
       r.getCell('totalPagu').numFmt = '#,##0'
     }
 
-    // Sheet 3: Detail per Sub Kegiatan & Paket/Kelompok
+    // Sheet 3: Rekap per Sub Kegiatan
+    const sheetSubKeg = workbook.addWorksheet('REKAP SUB KEGIATAN')
+    sheetSubKeg.columns = [
+      { header: 'Nama OPD', key: 'namaOPD', width: 32 },
+      { header: 'Kode', key: 'kode', width: 20 },
+      { header: 'Sub Kegiatan', key: 'subKegiatan', width: 45 },
+      { header: 'Sumber Dana', key: 'sumberDana', width: 50 },
+      { header: 'Jumlah Paket/Kelompok', key: 'jumlahPaket', width: 12 },
+      { header: 'Total Pagu (Rp)', key: 'totalPagu', width: 22 },
+    ]
+    headerStyle(sheetSubKeg.getRow(1))
+    for (const row of info.perSubKegList) {
+      const r = sheetSubKeg.addRow(row)
+      r.font = { name: 'Calibri', size: 9 }
+      r.getCell('totalPagu').numFmt = '#,##0'
+    }
+
+    // Sheet 4: Detail per Sub Kegiatan & Paket/Kelompok
     const sheetDetail = workbook.addWorksheet('DETAIL PAKET KELOMPOK')
     sheetDetail.columns = [
       { header: 'Nama OPD', key: 'namaOPD', width: 32 },
@@ -210,7 +264,7 @@ async function exportExcelBidang(info) {
     a.click()
     document.body.removeChild(a)
     URL.revokeObjectURL(url)
-    ElMessage.success(`Bidang ${info.bidang} berhasil diekspor (3 sheet)`)
+    ElMessage.success(`Bidang ${info.bidang} berhasil diekspor (4 sheet)`)
   } catch (err) {
     ElMessage.error('Gagal ekspor: ' + err.message)
   } finally {
@@ -291,6 +345,40 @@ async function exportExcelBidang(info) {
                 <el-table-column prop="totalPagu" label="Pagu (Rp)" width="170" align="right">
                   <template #default="{ row }">{{ formatRp(row.totalPagu) }}</template>
                 </el-table-column>
+              </el-table>
+            </div>
+
+            <!-- Rekap per Sub Kegiatan (semua sumber dana & paket digabung) -->
+            <div style="margin-bottom: 12px;">
+              <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 6px; flex-wrap: wrap;">
+                <div style="font-size: 11px; font-weight: 600; color: #606266; text-transform: uppercase; letter-spacing: 0.5px;">
+                  Rekap per Sub Kegiatan
+                  <span style="font-weight: 400; color: #909399; margin-left: 6px;">
+                    <template v-if="(searchSubKegByBidang[info.bidang] || '').trim()">{{ subKegRows(info).length }} dari {{ info.perSubKegList.length }} sub kegiatan</template>
+                    <template v-else>({{ info.perSubKegList.length }} sub kegiatan)</template>
+                  </span>
+                </div>
+                <el-input
+                  v-model="searchSubKegByBidang[info.bidang]"
+                  placeholder="Cari OPD / sub kegiatan / sumber dana..."
+                  :prefix-icon="Search"
+                  clearable
+                  size="small"
+                  style="max-width: 320px;"
+                />
+              </div>
+              <el-table :data="subKegRows(info)" size="small" border max-height="360" show-summary :summary-method="summaryPagu" style="width: 100%;">
+                <el-table-column prop="namaOPD" label="Nama OPD" width="200" fixed="left" show-overflow-tooltip />
+                <el-table-column prop="kode" label="Kode" width="148" show-overflow-tooltip />
+                <el-table-column prop="subKegiatan" label="Sub Kegiatan" min-width="260" show-overflow-tooltip />
+                <el-table-column prop="sumberDana" label="Sumber Dana" min-width="220" show-overflow-tooltip />
+                <el-table-column prop="jumlahPaket" label="Paket/Kel." width="95" align="center" />
+                <el-table-column prop="totalPagu" label="Pagu (Rp)" width="170" align="right">
+                  <template #default="{ row }">{{ formatRp(row.totalPagu) }}</template>
+                </el-table-column>
+                <template #empty>
+                  <span style="color: #909399;">Tidak ada baris yang cocok.</span>
+                </template>
               </el-table>
             </div>
 
